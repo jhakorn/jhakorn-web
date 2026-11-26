@@ -1,8 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$PackageFile,
-    [switch]$ValidateOnly,
-    [switch]$AllowWebClientRestart
+    [switch]$ValidateOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,7 +98,7 @@ function Remove-CloudStage {
 
 function Start-CloudController {
     param([string]$Path, [string]$Hash, [int]$Length, [string[]]$Files,
-        [bool]$Restart, [scriptblock]$OnInterfaceReady)
+        [scriptblock]$OnInterfaceReady)
     $ErrorActionPreference = 'Stop'
     # Get-Acl y Set-Acl deben usar el módulo de este Windows PowerShell.
     $securityModule = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
@@ -133,7 +132,8 @@ function Start-CloudController {
                 Set-Acl -LiteralPath $target -AclObject $acl
             }
         }
-        & (Join-Path $stage 'CLOUD-JHAKORN.ps1') -AllowWebClientRestart:$Restart -OnInterfaceReady $OnInterfaceReady
+        # A running WebClient can serve connections in other logon sessions.
+        & (Join-Path $stage 'CLOUD-JHAKORN.ps1') -OnInterfaceReady $OnInterfaceReady
         if ($LASTEXITCODE -ne 0) { throw "El controlador terminó con código $LASTEXITCODE." }
     } finally {
         Remove-CloudStage $stage $Files
@@ -142,7 +142,7 @@ function Start-CloudController {
 
 function Invoke-CloudElevated {
     param([string]$Path, [string]$Hash, [int]$Length, [string[]]$Files,
-        [bool]$Restart, [string]$StartupName)
+        [string]$StartupName)
     $ErrorActionPreference = 'Stop'
     $startup = [IO.Pipes.NamedPipeClientStream]::new('.', $StartupName, 'InOut', 'Asynchronous', 'Identification')
     $writer = $null
@@ -160,7 +160,7 @@ function Invoke-CloudElevated {
             }
             $state.Accepted = $true
         }.GetNewClosure()
-        Start-CloudController $Path $Hash $Length $Files $Restart $onReady
+        Start-CloudController $Path $Hash $Length $Files $onReady
     } catch {
         if ($writer -and -not $state.Accepted -and $startup.IsConnected) {
             try { $writer.WriteLine('ERROR ' + ($_.Exception.Message -replace '[\r\n]+', ' ')) } catch { }
@@ -231,22 +231,19 @@ try {
         Copy-Item -LiteralPath (Join-Path $localPackage.DirectoryName $manifestName) -Destination $manifestPath
     } else {
         $origin = 'https://jhakorn.com/scripts/cloud-jhakorn/'
-        Invoke-WebRequest -Uri ($origin + $archiveName) -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $zipPath
-        Invoke-WebRequest -Uri ($origin + $manifestName) -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $manifestPath
+        & {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri ($origin + $archiveName) -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $zipPath
+            Invoke-WebRequest -Uri ($origin + $manifestName) -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $manifestPath
+        }
     }
     Test-CloudManifest $manifestPath $version $archiveName $expectedHash $expectedLength $signerHash `
         ([Convert]::FromBase64String($rootDer)) ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($chainCode)))
     $bytes = Read-CloudRelease $zipPath $expectedHash $expectedLength
     Expand-CloudRelease $bytes $temporary $files
-    Write-Host "CLOUD JHAKORN $version verificado."
-    if ($ValidateOnly) { return }
-
-    $restart = $AllowWebClientRestart.IsPresent
-    if (-not $PSBoundParameters.ContainsKey('AllowWebClientRestart') -and
-        (Get-Service -Name WebClient).Status -eq 'Running') {
-        Write-Host 'Por defecto, CLOUD JHAKORN conserva WebClient activo y su límite actual. El valor predeterminado es 50 MB.'
-        Write-Host 'Para cargar el límite ampliado, el reinicio temporal de WebClient puede interrumpir unidades o transferencias WebDAV.'
-        $restart = (Read-Host 'Escriba REINICIAR para autorizar la parada inicial y la restauración al salir. Enter conserva el servicio') -ceq 'REINICIAR'
+    if ($ValidateOnly) {
+        Write-Host "CLOUD JHAKORN $version verificado."
+        return
     }
 
     Import-Module (Join-Path $temporary 'InteractiveIdentity.psm1') -ErrorAction Stop
@@ -267,10 +264,9 @@ try {
         }
     )
     $literalFiles = ($files | ForEach-Object { ConvertTo-CloudLiteral $_ }) -join ','
-    $restartLiteral = if ($restart) { '$true' } else { '$false' }
-    $body += 'try {{ Invoke-CloudElevated {0} {1} {2} @({3}) {4} {5} }} catch {{ Write-Error $_; exit 1 }}' -f
+    $body += 'try {{ Invoke-CloudElevated {0} {1} {2} @({3}) {4} }} catch {{ Write-Error $_; exit 1 }}' -f
         (ConvertTo-CloudLiteral $zipPath), (ConvertTo-CloudLiteral $expectedHash), $expectedLength,
-        $literalFiles, $restartLiteral, (ConvertTo-CloudLiteral $startupName)
+        $literalFiles, (ConvertTo-CloudLiteral $startupName)
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body -join [Environment]::NewLine))
     $exe = Join-Path $PSHOME 'powershell.exe'
     $start = @{ FilePath = $exe; ArgumentList = @('-NoProfile','-EncodedCommand',$encoded); WindowStyle = 'Hidden'; PassThru = $true }
@@ -307,6 +303,4 @@ if ($launchError) {
 if ($consoleHost) {
     # Solicitar a este host que cierre su propia sesión. En hosts embebidos se conserva.
     $Host.SetShouldExit(0)
-} else {
-    Write-Host 'CLOUD JHAKORN está abierto. Este host de PowerShell se conserva.'
 }
