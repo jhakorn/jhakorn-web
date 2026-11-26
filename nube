@@ -1,0 +1,312 @@
+﻿[CmdletBinding()]
+param(
+    [string]$PackageFile,
+    [switch]$ValidateOnly,
+    [switch]$AllowWebClientRestart
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Test-CloudManifest {
+    param([string]$Path, [string]$Version, [string]$Archive, [string]$Hash,
+        [int]$Length, [string]$Signer, [byte[]]$Anchor, [string]$ChainSource)
+    $item = Get-Item -LiteralPath $Path
+    if ($item.Length -lt 1 -or $item.Length -gt 65536) { throw 'Tamaño inválido del manifiesto CMS.' }
+    Add-Type -AssemblyName System.Security
+    $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+    $cms.Decode([IO.File]::ReadAllBytes($Path))
+    if ($cms.Detached -or $cms.SignerInfos.Count -ne 1 -or
+        $cms.ContentInfo.ContentType.Value -ne '1.2.840.113549.1.7.1') {
+        throw 'Formato o cantidad de firmantes inválida en el manifiesto CMS.'
+    }
+    $info = $cms.SignerInfos[0]
+    if ($info.DigestAlgorithm.Value -ne '2.16.840.1.101.3.4.2.1' -or -not $info.Certificate) {
+        throw 'El manifiesto CMS no tiene un certificado de firma SHA-256.'
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $fingerprint = [BitConverter]::ToString($sha.ComputeHash($info.Certificate.RawData)).Replace('-', '') }
+    finally { $sha.Dispose() }
+    if ($fingerprint -cne $Signer) { throw 'Firmante del manifiesto CMS no autorizado.' }
+    $cms.CheckSignature($true)
+    if (-not ('Jhakorn.Cloud.Release.CmsChain' -as [type])) {
+        Add-Type -TypeDefinition $ChainSource -ErrorAction Stop
+    }
+    [Jhakorn.Cloud.Release.CmsChain]::Verify($info.Certificate, $Anchor)
+    $manifest = [Text.UTF8Encoding]::new($false, $true).GetString($cms.ContentInfo.Content) | ConvertFrom-Json
+    if ($manifest.schema -ne 1 -or $manifest.version -cne $Version -or
+        $manifest.package -cne $Archive -or $manifest.length -ne $Length -or $manifest.sha256 -cne $Hash) {
+        throw 'El manifiesto CMS firmado no corresponde a esta versión y ZIP.'
+    }
+}
+
+function Read-CloudRelease {
+    param([string]$Path, [string]$ExpectedHash, [int]$ExpectedLength)
+    $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        if ($stream.Length -ne $ExpectedLength) { throw 'El tamaño del paquete no coincide.' }
+        $bytes = New-Object byte[] $ExpectedLength
+        $offset = 0
+        while ($offset -lt $ExpectedLength) {
+            $read = $stream.Read($bytes, $offset, $ExpectedLength - $offset)
+            if ($read -eq 0) { throw 'Paquete incompleto.' }
+            $offset += $read
+        }
+        $actual = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+        if ($actual -cne $ExpectedHash) { throw 'SHA-256 del paquete no coincide.' }
+        return ,$bytes
+    } finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
+}
+
+function Expand-CloudRelease {
+    param([byte[]]$Bytes, [string]$Destination, [string[]]$Files)
+    Add-Type -AssemblyName System.IO.Compression
+    $buffer = [IO.MemoryStream]::new($Bytes, $false)
+    $zip = $null
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($buffer, 'Read')
+        if ($zip.Entries.Count -ne $Files.Count) { throw 'Contenido inesperado en el ZIP.' }
+        foreach ($name in $Files) {
+            $entries = @($zip.Entries | Where-Object FullName -CEQ $name)
+            if ($entries.Count -ne 1 -or $entries[0].Length -lt 1 -or $entries[0].Length -gt 1048576) {
+                throw "Entrada inválida en el ZIP: $name"
+            }
+            $target = Join-Path $Destination $name
+            $entryStream = $entries[0].Open()
+            try {
+                $output = [IO.File]::Open($target, 'CreateNew', 'Write', 'None')
+                try { $entryStream.CopyTo($output) } finally { $output.Dispose() }
+            } finally { $entryStream.Dispose() }
+        }
+    } finally {
+        if ($zip) { $zip.Dispose() }
+        $buffer.Dispose()
+    }
+}
+
+function Remove-CloudStage {
+    param([string]$Directory, [string[]]$Files)
+    foreach ($name in $Files) {
+        $item = Join-Path $Directory $name
+        if ([IO.File]::Exists($item)) { [IO.File]::Delete($item) }
+    }
+    [IO.Directory]::Delete($Directory, $false)
+}
+
+function Start-CloudController {
+    param([string]$Path, [string]$Hash, [int]$Length, [string[]]$Files,
+        [bool]$Restart, [scriptblock]$OnInterfaceReady)
+    $ErrorActionPreference = 'Stop'
+    # Get-Acl y Set-Acl deben usar el módulo de este Windows PowerShell.
+    $securityModule = Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1'
+    Import-Module -Name $securityModule -ErrorAction Stop
+    $bytes = Read-CloudRelease $Path $Hash $Length
+    $programFiles = [Environment]::GetFolderPath('ProgramFiles')
+    $parent = Get-Item -LiteralPath $programFiles
+    if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Program Files es un punto de reanálisis.' }
+    $stage = Join-Path $programFiles ('CLOUD-JHAKORN-' + [guid]::NewGuid().ToString('N'))
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    $security.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    foreach ($sid in @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-32-545')) {
+        $rights = if ($sid -eq 'S-1-5-32-545') { 'ReadAndExecute' } else { 'FullControl' }
+        $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($identity, $rights,
+            'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $security.AddAccessRule($rule)
+    }
+    if (Test-Path -LiteralPath $stage) { throw 'La carpeta temporal protegida ya existe.' }
+    [void][IO.Directory]::CreateDirectory($stage, $security)
+    try {
+        Expand-CloudRelease $bytes $stage $Files
+        # Admin owns every file. Omit inherited privileges from creator-owner.
+        $owner = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+        foreach ($name in $Files) {
+            $target = Join-Path $stage $name
+            $acl = Get-Acl -LiteralPath $target
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]) -ne $owner) {
+                $acl.SetOwner($owner)
+                Set-Acl -LiteralPath $target -AclObject $acl
+            }
+        }
+        & (Join-Path $stage 'CLOUD-JHAKORN.ps1') -AllowWebClientRestart:$Restart -OnInterfaceReady $OnInterfaceReady
+        if ($LASTEXITCODE -ne 0) { throw "El controlador terminó con código $LASTEXITCODE." }
+    } finally {
+        Remove-CloudStage $stage $Files
+    }
+}
+
+function Invoke-CloudElevated {
+    param([string]$Path, [string]$Hash, [int]$Length, [string[]]$Files,
+        [bool]$Restart, [string]$StartupName)
+    $ErrorActionPreference = 'Stop'
+    $startup = [IO.Pipes.NamedPipeClientStream]::new('.', $StartupName, 'InOut', 'Asynchronous', 'Identification')
+    $writer = $null
+    $state = @{ Accepted = $false }
+    try {
+        $startup.Connect(12000)
+        $writer = [IO.StreamWriter]::new($startup, [Text.UTF8Encoding]::new($false), 1024, $true)
+        $writer.AutoFlush = $true
+        $onReady = {
+            $writer.WriteLine('READY')
+            $ack = [byte[]]::new(1)
+            $receipt = $startup.ReadAsync($ack, 0, 1)
+            if (-not $receipt.Wait(6500) -or $receipt.Result -ne 1 -or $ack[0] -ne 1) {
+                throw 'La consola no confirmó la apertura de la interfaz.'
+            }
+            $state.Accepted = $true
+        }.GetNewClosure()
+        Start-CloudController $Path $Hash $Length $Files $Restart $onReady
+    } catch {
+        if ($writer -and -not $state.Accepted -and $startup.IsConnected) {
+            try { $writer.WriteLine('ERROR ' + ($_.Exception.Message -replace '[\r\n]+', ' ')) } catch { }
+        }
+        throw
+    } finally {
+        if ($writer) {
+            try { $writer.Dispose() } catch [IO.IOException] { }
+        }
+        $startup.Dispose()
+    }
+}
+
+function Wait-CloudInterface {
+    param([IO.Pipes.NamedPipeServerStream]$Startup, [Diagnostics.Process]$Controller)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $connection = $Startup.BeginWaitForConnection($null, $null)
+    while (-not $connection.AsyncWaitHandle.WaitOne(200)) {
+        if ($Controller.HasExited) { throw "El controlador no inició el canal. Código $($Controller.ExitCode)." }
+        if ($clock.Elapsed.TotalSeconds -ge 20) { throw 'El controlador no inició el canal a tiempo.' }
+    }
+    $Startup.EndWaitForConnection($connection)
+    $connection.AsyncWaitHandle.Dispose()
+    if (-not [Jhakorn.Cloud.InteractiveShell]::HasClient($Startup, $Controller.Id)) {
+        throw 'El canal de inicio no corresponde al controlador.'
+    }
+    $reader = [IO.StreamReader]::new($Startup, [Text.UTF8Encoding]::new($false), $false, 1024, $true)
+    try {
+        $notice = $reader.ReadLineAsync()
+        while (-not $notice.Wait(200)) {
+            if ($clock.Elapsed.TotalSeconds -ge 120) { throw 'El controlador no confirmó la interfaz a tiempo.' }
+        }
+        if ($notice.Result -like 'ERROR *') { throw $notice.Result.Substring(6) }
+        if ($notice.Result -ne 'READY' -or $Controller.HasExited) { throw 'El controlador no confirmó una interfaz activa.' }
+        $Startup.WriteByte(1)
+        $Startup.Flush()
+    } finally { $reader.Dispose() }
+}
+
+function ConvertTo-CloudLiteral {
+    param([string]$Value)
+    "'" + $Value.Replace("'", "''") + "'"
+}
+
+if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion -lt [version]'5.1' -or
+    ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess)) {
+    throw 'Use Windows PowerShell 5.1 de la arquitectura nativa.'
+}
+$version = '1.0.0'
+$archiveName = 'CLOUD-JHAKORN-1.0.0.zip'
+$expectedHash = '9D45F33083B7961D4E18B40E409E4A9008FE4A34BAE9D7232988045156364BF7'
+$expectedLength = 90881
+$signerHash = '0C8BCBDFDB6D7835F001BBA20A07E9FAA2FA1A94646B48CB0D70B76F72788B80'
+$rootDer = 'MIIFAzCCAuugAwIBAgIQO3NGNcuytYBP2QUHB0gpaDANBgkqhkiG9w0BAQsFADAaMRgwFgYDVQQDDA9KSEFLT1JOIFJvb3QgQ0EwHhcNMjYwOTA5MjIzNTE1WhcNMzYwOTA5MjI0NTEzWjAaMRgwFgYDVQQDDA9KSEFLT1JOIFJvb3QgQ0EwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQDBJveq3d1ePSbIM5p9i9I4gdgyfjrzJVys+3jR37j7ofd+2F8lmlwnB0Mctv/kN4poXZ3OaNVecxfFpfK1DFDGnX8DWpI8DbQ4l6s598O68NzTI9o/KYPob9c1CpNh4ZncsUTlGpf89GdgVeIWS7gHp1F7l3OD6gf5Pbi3vupj0xz4BEo3dtxMqSoR5sIQNFu6qEzesqhkXaU9duvRrU/SfioembUipxmedoEUeHYbeELYODMg+miGEfnvyYCc7DbvoyWmj9+f5KzMe2K0eoFbi59hZK87qJTIwEESBa+h7/VcUp4fbm0e+LbXYsUqd3Fzyo5uQnT4P7om4l+WB5ZfzVev7QMtiLWHlELaANsp4meBdo0FTnyWpTcEwbYw+mcGOGISmUU0Dgz4Kt4pLEOLA+alSB3dy3A3oxCnUcVrMN0atS1VIqai9gGjC5JyUrfiZqwho4tyfhM+bbjZsC4R++9sWmzDmmYcAcdmtmZMcXRYN+jrCd6Vtgt5Zf5FQoSlcb2/ZoYkYSamSmgqo6eoceDACkWutG25Q8d91bawb+BTffBcJt6IFrzEHbYujEx8i8TzdsE6r4+8OBXT16LIRNWNZwmC3bvOmP0SgbM1xqhTTOl/Ko2f6DQRt61T549XCsp/UMK7RXBV2OkG47A2dBykJN7FM+ahpnofXIgFbQIDAQABo0UwQzAOBgNVHQ8BAf8EBAMCAYYwEgYDVR0TAQH/BAgwBgEB/wIBATAdBgNVHQ4EFgQUZduAkGE0Eyg+ues8YighoLdRiFwwDQYJKoZIhvcNAQELBQADggIBAEKz2kxW6bcNo3IzdZHUjL0HMsDwHyvwEjxHCv/lMEN2/kHJX6/dB4V6oclQ/JbsMMEpZL719ouS5SfS7hyjiLVoDW3zMG4KlVtKDFYhMB/7+dxhMf+aHGMcsdOS8S/yl/lKtoFfmsTZ5M4fbLfauySexe6bgWYKqN17KOQkZu+pyojOHv+N9NHE1sM1kIAC6X+Akxw3qkQzEhh7FLYC7CoFo2pYM/Eb7CWeak531BZ1R2Ks3EUb5FOILyuhpsTV9VC6uxT3nenFpisXEBXh/PaqY83Z5xRfZeCXtuvviEik4qp3Luz+ANlMMhT99lF3baM1Xz/xIh3Nbkvy1WzwfdnYxwulqXMJUKzUU+ZYXlA2r1jkOe4NNJR7CnAwwk6Mshj420FbZjyG1MAEUOluiWjlL9UfuzYpaPBnt0KrAmy6DpYpOuPMrhet76nh24M/EYcTfcywOAj5Rb+mS3ls75sVhbHZlAKDTjDfs9h4q8cDb9I2DYCO3r4EHWGZ/y0JjyObuxfvnMo2o497GAJbMe6mpreCh3zkFJ5d+Zg6cnxuHWJLzrIZjfX8xi5LRUUbI6m+JgMBc+WsS5DYQ6V1zClpUAXos16XqEDrznT9pHGwdwSVYbxjt2X/epB5xh+18SUFnzwZkuJTwlDzdPXVmJGpki4EO/Y2UABVgA6b+OMQ'
+$chainCode = 'dXNpbmcgU3lzdGVtOwp1c2luZyBTeXN0ZW0uQ29tcG9uZW50TW9kZWw7CnVzaW5nIFN5c3RlbS5SdW50aW1lLkludGVyb3BTZXJ2aWNlczsKdXNpbmcgU3lzdGVtLlNlY3VyaXR5LkNyeXB0b2dyYXBoeS5YNTA5Q2VydGlmaWNhdGVzOwoKbmFtZXNwYWNlIEpoYWtvcm4uQ2xvdWQuUmVsZWFzZQp7CiAgICBwdWJsaWMgc3RhdGljIGNsYXNzIENtc0NoYWluCiAgICB7CiAgICAgICAgW1N0cnVjdExheW91dChMYXlvdXRLaW5kLlNlcXVlbnRpYWwpXQogICAgICAgIHByaXZhdGUgc3RydWN0IEVuZ2luZUNvbmZpZwogICAgICAgIHsKICAgICAgICAgICAgcHVibGljIGludCBTaXplOwogICAgICAgICAgICBwdWJsaWMgSW50UHRyIFJlc3RyaWN0ZWRSb290LCBSZXN0cmljdGVkVHJ1c3QsIFJlc3RyaWN0ZWRPdGhlcjsKICAgICAgICAgICAgcHVibGljIGludCBBZGRpdGlvbmFsQ291bnQ7CiAgICAgICAgICAgIHB1YmxpYyBJbnRQdHIgQWRkaXRpb25hbFN0b3JlczsKICAgICAgICAgICAgcHVibGljIGludCBGbGFncywgUmV0cmlldmFsVGltZW91dCwgTWF4aW11bUNhY2hlZCwgQ3ljbGVEZXRlY3Rpb247CiAgICAgICAgICAgIHB1YmxpYyBJbnRQdHIgRXhjbHVzaXZlUm9vdCwgRXhjbHVzaXZlVHJ1c3RlZFBlb3BsZTsKICAgICAgICAgICAgcHVibGljIGludCBFeGNsdXNpdmVGbGFnczsKICAgICAgICB9CgogICAgICAgIFtTdHJ1Y3RMYXlvdXQoTGF5b3V0S2luZC5TZXF1ZW50aWFsKV0KICAgICAgICBwcml2YXRlIHN0cnVjdCBVc2FnZQogICAgICAgIHsKICAgICAgICAgICAgcHVibGljIGludCBDb3VudDsKICAgICAgICAgICAgcHVibGljIEludFB0ciBJZGVudGlmaWVyczsKICAgICAgICB9CgogICAgICAgIFtTdHJ1Y3RMYXlvdXQoTGF5b3V0S2luZC5TZXF1ZW50aWFsKV0KICAgICAgICBwcml2YXRlIHN0cnVjdCBVc2FnZU1hdGNoCiAgICAgICAgewogICAgICAgICAgICBwdWJsaWMgaW50IFR5cGU7CiAgICAgICAgICAgIHB1YmxpYyBVc2FnZSBVc2FnZTsKICAgICAgICB9CgogICAgICAgIFtTdHJ1Y3RMYXlvdXQoTGF5b3V0S2luZC5TZXF1ZW50aWFsKV0KICAgICAgICBwcml2YXRlIHN0cnVjdCBDaGFpblBhcmFtZXRlcnMKICAgICAgICB7CiAgICAgICAgICAgIHB1YmxpYyBpbnQgU2l6ZTsKICAgICAgICAgICAgcHVibGljIFVzYWdlTWF0Y2ggUmVxdWVzdGVkVXNhZ2U7CiAgICAgICAgICAgIHB1YmxpYyBVc2FnZU1hdGNoIElzc3VhbmNlUG9saWN5OwogICAgICAgICAgICBwdWJsaWMgaW50IFJldHJpZXZhbFRpbWVvdXQsIENoZWNrRnJlc2huZXNzLCBGcmVzaG5lc3NUaW1lOwogICAgICAgICAgICBwdWJsaWMgSW50UHRyIENhY2hlUmVzeW5jOwogICAgICAgICAgICBwdWJsaWMgSW50UHRyIFN0cm9uZ1NpZ25QYXJhbWV0ZXJzOwogICAgICAgICAgICBwdWJsaWMgaW50IFN0cm9uZ1NpZ25GbGFnczsKICAgICAgICB9CgogICAgICAgIFtTdHJ1Y3RMYXlvdXQoTGF5b3V0S2luZC5TZXF1ZW50aWFsKV0KICAgICAgICBwcml2YXRlIHN0cnVjdCBDaGFpblN0YXR1cwogICAgICAgIHsKICAgICAgICAgICAgcHVibGljIGludCBTaXplOwogICAgICAgICAgICBwdWJsaWMgdWludCBFcnJvclN0YXR1cywgSW5mb1N0YXR1czsKICAgICAgICB9CgogICAgICAgIFtEbGxJbXBvcnQoImNyeXB0MzIuZGxsIiwgU2V0TGFzdEVycm9yID0gdHJ1ZSldCiAgICAgICAgcHJpdmF0ZSBzdGF0aWMgZXh0ZXJuIEludFB0ciBDZXJ0T3BlblN0b3JlKEludFB0ciBwcm92aWRlciwgaW50IGVuY29kaW5nLCBJbnRQdHIgY3J5cHRvLCBpbnQgZmxhZ3MsIEludFB0ciBwYXJhbWV0ZXIpOwogICAgICAgIFtEbGxJbXBvcnQoImNyeXB0MzIuZGxsIiwgU2V0TGFzdEVycm9yID0gdHJ1ZSldCiAgICAgICAgcHJpdmF0ZSBzdGF0aWMgZXh0ZXJuIGJvb2wgQ2VydEFkZEVuY29kZWRDZXJ0aWZpY2F0ZVRvU3RvcmUoSW50UHRyIHN0b3JlLCBpbnQgZW5jb2RpbmcsIGJ5dGVbXSBjZXJ0aWZpY2F0ZSwgaW50IGxlbmd0aCwgaW50IGRpc3Bvc2l0aW9uLCBJbnRQdHIgY29udGV4dCk7CiAgICAgICAgW0RsbEltcG9ydCgiY3J5cHQzMi5kbGwiLCBTZXRMYXN0RXJyb3IgPSB0cnVlKV0KICAgICAgICBwcml2YXRlIHN0YXRpYyBleHRlcm4gYm9vbCBDZXJ0Q2xvc2VTdG9yZShJbnRQdHIgc3RvcmUsIGludCBmbGFncyk7CiAgICAgICAgW0RsbEltcG9ydCgiY3J5cHQzMi5kbGwiLCBTZXRMYXN0RXJyb3IgPSB0cnVlKV0KICAgICAgICBwcml2YXRlIHN0YXRpYyBleHRlcm4gYm9vbCBDZXJ0Q3JlYXRlQ2VydGlmaWNhdGVDaGFpbkVuZ2luZShyZWYgRW5naW5lQ29uZmlnIGNvbmZpZywgb3V0IEludFB0ciBlbmdpbmUpOwogICAgICAgIFtEbGxJbXBvcnQoImNyeXB0MzIuZGxsIildCiAgICAgICAgcHJpdmF0ZSBzdGF0aWMgZXh0ZXJuIHZvaWQgQ2VydEZyZWVDZXJ0aWZpY2F0ZUNoYWluRW5naW5lKEludFB0ciBlbmdpbmUpOwogICAgICAgIFtEbGxJbXBvcnQoImNyeXB0MzIuZGxsIiwgU2V0TGFzdEVycm9yID0gdHJ1ZSldCiAgICAgICAgcHJpdmF0ZSBzdGF0aWMgZXh0ZXJuIGJvb2wgQ2VydEdldENlcnRpZmljYXRlQ2hhaW4oSW50UHRyIGVuZ2luZSwgSW50UHRyIGNlcnRpZmljYXRlLCBJbnRQdHIgdGltZSwKICAgICAgICAgICAgSW50UHRyIGV4dHJhU3RvcmUsIHJlZiBDaGFpblBhcmFtZXRlcnMgcGFyYW1ldGVycywgdWludCBmbGFncywgSW50UHRyIHJlc2VydmVkLCBvdXQgSW50UHRyIGNoYWluKTsKICAgICAgICBbRGxsSW1wb3J0KCJjcnlwdDMyLmRsbCIpXQogICAgICAgIHByaXZhdGUgc3RhdGljIGV4dGVybiB2b2lkIENlcnRGcmVlQ2VydGlmaWNhdGVDaGFpbihJbnRQdHIgY2hhaW4pOwoKICAgICAgICBwdWJsaWMgc3RhdGljIHZvaWQgVmVyaWZ5KFg1MDlDZXJ0aWZpY2F0ZTIgc2lnbmVyLCBieXRlW10gcm9vdCkKICAgICAgICB7CiAgICAgICAgICAgIEludFB0ciBzdG9yZSA9IENlcnRPcGVuU3RvcmUobmV3IEludFB0cigyKSwgMCwgSW50UHRyLlplcm8sIDAsIEludFB0ci5aZXJvKTsKICAgICAgICAgICAgaWYgKHN0b3JlID09IEludFB0ci5aZXJvKSB0aHJvdyBuZXcgV2luMzJFeGNlcHRpb24oTWFyc2hhbC5HZXRMYXN0V2luMzJFcnJvcigpLCAiQ2VydE9wZW5TdG9yZSAobWVtb3JpYSkiKTsKICAgICAgICAgICAgSW50UHRyIGVuZ2luZSA9IEludFB0ci5aZXJvLCBjaGFpbiA9IEludFB0ci5aZXJvLCBvaWQgPSBJbnRQdHIuWmVybywgaWRlbnRpZmllcnMgPSBJbnRQdHIuWmVybzsKICAgICAgICAgICAgdHJ5CiAgICAgICAgICAgIHsKICAgICAgICAgICAgICAgIGlmICghQ2VydEFkZEVuY29kZWRDZXJ0aWZpY2F0ZVRvU3RvcmUoc3RvcmUsIDEsIHJvb3QsIHJvb3QuTGVuZ3RoLCA0LCBJbnRQdHIuWmVybykpCiAgICAgICAgICAgICAgICAgICAgdGhyb3cgbmV3IFdpbjMyRXhjZXB0aW9uKE1hcnNoYWwuR2V0TGFzdFdpbjMyRXJyb3IoKSwgIkNlcnRBZGRFbmNvZGVkQ2VydGlmaWNhdGVUb1N0b3JlIik7CiAgICAgICAgICAgICAgICB2YXIgY29uZmlnID0gbmV3IEVuZ2luZUNvbmZpZyB7IFNpemUgPSBNYXJzaGFsLlNpemVPZih0eXBlb2YoRW5naW5lQ29uZmlnKSksIEV4Y2x1c2l2ZVJvb3QgPSBzdG9yZSB9OwogICAgICAgICAgICAgICAgaWYgKCFDZXJ0Q3JlYXRlQ2VydGlmaWNhdGVDaGFpbkVuZ2luZShyZWYgY29uZmlnLCBvdXQgZW5naW5lKSkKICAgICAgICAgICAgICAgICAgICB0aHJvdyBuZXcgV2luMzJFeGNlcHRpb24oTWFyc2hhbC5HZXRMYXN0V2luMzJFcnJvcigpLCAiQ2VydENyZWF0ZUNlcnRpZmljYXRlQ2hhaW5FbmdpbmUiKTsKICAgICAgICAgICAgICAgIG9pZCA9IE1hcnNoYWwuU3RyaW5nVG9IR2xvYmFsQW5zaSgiMS4zLjYuMS41LjUuNy4zLjMiKTsKICAgICAgICAgICAgICAgIGlkZW50aWZpZXJzID0gTWFyc2hhbC5BbGxvY0hHbG9iYWwoSW50UHRyLlNpemUpOwogICAgICAgICAgICAgICAgTWFyc2hhbC5Xcml0ZUludFB0cihpZGVudGlmaWVycywgb2lkKTsKICAgICAgICAgICAgICAgIHZhciBhcmdzID0gbmV3IENoYWluUGFyYW1ldGVycyB7IFNpemUgPSBNYXJzaGFsLlNpemVPZih0eXBlb2YoQ2hhaW5QYXJhbWV0ZXJzKSksCiAgICAgICAgICAgICAgICAgICAgUmVxdWVzdGVkVXNhZ2UgPSBuZXcgVXNhZ2VNYXRjaCB7IFVzYWdlID0gbmV3IFVzYWdlIHsgQ291bnQgPSAxLCBJZGVudGlmaWVycyA9IGlkZW50aWZpZXJzIH0gfSB9OwogICAgICAgICAgICAgICAgLy8gQUlBIGFuZCBhdXRvbWF0aWMgcHVibGljLXJvb3QgdXBkYXRlcyBwcm92aWRlIG5vIGlucHV0IHRvIHRoaXMgZXhjbHVzaXZlIGNoYWluLgogICAgICAgICAgICAgICAgY29uc3QgdWludCBEaXNhYmxlQWlhID0gMHgyMDAwLCBEaXNhYmxlQXV0aFJvb3RBdXRvVXBkYXRlID0gMHgxMDA7CiAgICAgICAgICAgICAgICBpZiAoIUNlcnRHZXRDZXJ0aWZpY2F0ZUNoYWluKGVuZ2luZSwgc2lnbmVyLkhhbmRsZSwgSW50UHRyLlplcm8sIHN0b3JlLCByZWYgYXJncywKICAgICAgICAgICAgICAgICAgICBEaXNhYmxlQWlhIHwgRGlzYWJsZUF1dGhSb290QXV0b1VwZGF0ZSwgSW50UHRyLlplcm8sIG91dCBjaGFpbikpCiAgICAgICAgICAgICAgICAgICAgdGhyb3cgbmV3IFdpbjMyRXhjZXB0aW9uKE1hcnNoYWwuR2V0TGFzdFdpbjMyRXJyb3IoKSwgIkNlcnRHZXRDZXJ0aWZpY2F0ZUNoYWluIik7CiAgICAgICAgICAgICAgICB2YXIgc3RhdHVzID0gKENoYWluU3RhdHVzKU1hcnNoYWwuUHRyVG9TdHJ1Y3R1cmUoY2hhaW4sIHR5cGVvZihDaGFpblN0YXR1cykpOwogICAgICAgICAgICAgICAgaWYgKHN0YXR1cy5FcnJvclN0YXR1cyAhPSAwKQogICAgICAgICAgICAgICAgICAgIHRocm93IG5ldyBJbnZhbGlkT3BlcmF0aW9uRXhjZXB0aW9uKFN0cmluZy5Gb3JtYXQoIkNhZGVuYSBDTVMgbm8gdsOhbGlkYSAoMHh7MDpYOH0pLiIsIHN0YXR1cy5FcnJvclN0YXR1cykpOwogICAgICAgICAgICB9CiAgICAgICAgICAgIGZpbmFsbHkKICAgICAgICAgICAgewogICAgICAgICAgICAgICAgaWYgKGlkZW50aWZpZXJzICE9IEludFB0ci5aZXJvKSBNYXJzaGFsLkZyZWVIR2xvYmFsKGlkZW50aWZpZXJzKTsKICAgICAgICAgICAgICAgIGlmIChvaWQgIT0gSW50UHRyLlplcm8pIE1hcnNoYWwuRnJlZUhHbG9iYWwob2lkKTsKICAgICAgICAgICAgICAgIGlmIChjaGFpbiAhPSBJbnRQdHIuWmVybykgQ2VydEZyZWVDZXJ0aWZpY2F0ZUNoYWluKGNoYWluKTsKICAgICAgICAgICAgICAgIGlmIChlbmdpbmUgIT0gSW50UHRyLlplcm8pIENlcnRGcmVlQ2VydGlmaWNhdGVDaGFpbkVuZ2luZShlbmdpbmUpOwogICAgICAgICAgICAgICAgQ2VydENsb3NlU3RvcmUoc3RvcmUsIDApOwogICAgICAgICAgICB9CiAgICAgICAgfQogICAgfQp9Cg=='
+$manifestName = $archiveName + '.p7m'
+$files = @('CLOUD-JHAKORN.ps1', 'CloudWorker.ps1', 'InteractiveIdentity.psm1', 'WebClientState.psm1',
+    'CloudWindow.psm1', 'WebDavNative.psm1', 'JHAKORN.ico', 'logo-jhakorn-256.png')
+$temporary = Join-Path ([IO.Path]::GetTempPath()) ('CLOUD-JHAKORN-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($temporary)
+$launchError = $null
+try {
+    $zipPath = Join-Path $temporary $archiveName
+    $manifestPath = Join-Path $temporary $manifestName
+    if ($PackageFile) {
+        $localPackage = Get-Item -LiteralPath $PackageFile
+        Copy-Item -LiteralPath $localPackage.FullName -Destination $zipPath
+        Copy-Item -LiteralPath (Join-Path $localPackage.DirectoryName $manifestName) -Destination $manifestPath
+    } else {
+        $origin = 'https://jhakorn.com/scripts/cloud-jhakorn/'
+        Invoke-WebRequest -Uri ($origin + $archiveName) -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $zipPath
+        Invoke-WebRequest -Uri ($origin + $manifestName) -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 30 -OutFile $manifestPath
+    }
+    Test-CloudManifest $manifestPath $version $archiveName $expectedHash $expectedLength $signerHash `
+        ([Convert]::FromBase64String($rootDer)) ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($chainCode)))
+    $bytes = Read-CloudRelease $zipPath $expectedHash $expectedLength
+    Expand-CloudRelease $bytes $temporary $files
+    Write-Host "CLOUD JHAKORN $version verificado."
+    if ($ValidateOnly) { return }
+
+    $restart = $AllowWebClientRestart.IsPresent
+    if (-not $PSBoundParameters.ContainsKey('AllowWebClientRestart') -and
+        (Get-Service -Name WebClient).Status -eq 'Running') {
+        Write-Host 'Por defecto, CLOUD JHAKORN conserva WebClient activo y su límite actual. El valor predeterminado es 50 MB.'
+        Write-Host 'Para cargar el límite ampliado, el reinicio temporal de WebClient puede interrumpir unidades o transferencias WebDAV.'
+        $restart = (Read-Host 'Escriba REINICIAR para autorizar la parada inicial y la restauración al salir. Enter conserva el servicio') -ceq 'REINICIAR'
+    }
+
+    Import-Module (Join-Path $temporary 'InteractiveIdentity.psm1') -ErrorAction Stop
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        $startupAcl = [IO.Pipes.PipeSecurity]::new()
+        foreach ($sid in @($identity.User.Value, 'S-1-5-32-544', 'S-1-5-18')) {
+            $rule = [IO.Pipes.PipeAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid), 'FullControl', 'Allow')
+            $startupAcl.AddAccessRule($rule)
+        }
+    } finally { $identity.Dispose() }
+    $startupName = 'JHAKORN.Cloud.Startup.' + [guid]::NewGuid().ToString('N')
+    $body = @(
+        foreach ($name in @('Read-CloudRelease', 'Expand-CloudRelease', 'Remove-CloudStage', 'Start-CloudController', 'Invoke-CloudElevated')) {
+            "function $name {" + (Get-Item -LiteralPath "Function:$name").ScriptBlock.ToString() + '}'
+        }
+    )
+    $literalFiles = ($files | ForEach-Object { ConvertTo-CloudLiteral $_ }) -join ','
+    $restartLiteral = if ($restart) { '$true' } else { '$false' }
+    $body += 'try {{ Invoke-CloudElevated {0} {1} {2} @({3}) {4} {5} }} catch {{ Write-Error $_; exit 1 }}' -f
+        (ConvertTo-CloudLiteral $zipPath), (ConvertTo-CloudLiteral $expectedHash), $expectedLength,
+        $literalFiles, $restartLiteral, (ConvertTo-CloudLiteral $startupName)
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body -join [Environment]::NewLine))
+    $exe = Join-Path $PSHOME 'powershell.exe'
+    $start = @{ FilePath = $exe; ArgumentList = @('-NoProfile','-EncodedCommand',$encoded); WindowStyle = 'Hidden'; PassThru = $true }
+    if (-not $isAdmin) { $start.Verb = 'RunAs' }
+    $startup = [IO.Pipes.NamedPipeServerStream]::new($startupName, 'InOut', 1, 'Byte', 'Asynchronous', 4096, 4096, $startupAcl)
+    $proc = $null
+    try {
+        $proc = Start-Process @start
+        Wait-CloudInterface $startup $proc
+    } finally {
+        $startup.Dispose()
+        if ($proc) { $proc.Dispose() }
+    }
+} catch {
+    $launchError = $_
+} finally {
+    Remove-CloudStage $temporary ($files + @($archiveName, $manifestName))
+}
+
+$consoleHost = $Host.Name -eq 'ConsoleHost' -and -not (Get-Variable PSSenderInfo -ErrorAction SilentlyContinue)
+if ($launchError) {
+    if ($consoleHost -and -not [Console]::IsInputRedirected) {
+        $arguments = [Environment]::GetCommandLineArgs()
+        $keepOpen = $arguments -match '^-(?:noexit|noe)$'
+        $oneCommand = $arguments -match '^-(?:command|c|encodedcommand|enc|ec|e|file|f)$|^irm\s'
+        if ($oneCommand -and -not $keepOpen) {
+            Write-Error -ErrorRecord $launchError -ErrorAction Continue
+            [void](Read-Host 'Pulse Enter cuando quiera cerrar esta consola')
+        }
+    }
+    throw $launchError
+}
+
+if ($consoleHost) {
+    # Solicitar a este host que cierre su propia sesión. En hosts embebidos se conserva.
+    $Host.SetShouldExit(0)
+} else {
+    Write-Host 'CLOUD JHAKORN está abierto. Este host de PowerShell se conserva.'
+}
