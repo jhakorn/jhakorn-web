@@ -205,6 +205,63 @@ function ConvertTo-CloudLiteral {
     "'" + $Value.Replace("'", "''") + "'"
 }
 
+function Hide-CloudConsole {
+    try {
+        if (-not ('Jhakorn.Cloud.BootstrapConsole' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace Jhakorn.Cloud {
+    public static class BootstrapConsole {
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetConsoleWindow();
+        [DllImport("kernel32.dll")]
+        private static extern uint GetConsoleProcessList([Out] uint[] processes, uint length);
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y,
+            int width, int height, uint flags);
+
+        // SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        private const uint PreservePlacement = 0x0017;
+
+        public static IntPtr HideIfExclusive(uint pid) {
+            IntPtr window = GetConsoleWindow();
+            if (window == IntPtr.Zero || !IsWindowVisible(window)) return IntPtr.Zero;
+            var name = new StringBuilder(32);
+            if (GetClassName(window, name, name.Capacity) == 0 ||
+                name.ToString() != "ConsoleWindowClass") return IntPtr.Zero;
+            var processes = new uint[2];
+            if (GetConsoleProcessList(processes, 2) != 1 || processes[0] != pid)
+                return IntPtr.Zero;
+            // SWP_HIDEWINDOW
+            return SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, PreservePlacement | 0x0080)
+                ? window : IntPtr.Zero;
+        }
+
+        public static void Restore(IntPtr window) {
+            // SWP_SHOWWINDOW
+            if (window == GetConsoleWindow())
+                SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, PreservePlacement | 0x0040);
+        }
+    }
+}
+'@
+        }
+        [Jhakorn.Cloud.BootstrapConsole]::HideIfExclusive([uint32]$PID)
+    } catch {
+        # La ocultación es opcional si el anfitrión o las políticas no la permiten.
+        [IntPtr]::Zero
+    }
+}
+
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion -lt [version]'5.1' -or
     ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess)) {
     throw 'Use Windows PowerShell 5.1 de la arquitectura nativa.'
@@ -219,10 +276,17 @@ $chainCode = 'dXNpbmcgU3lzdGVtOwp1c2luZyBTeXN0ZW0uQ29tcG9uZW50TW9kZWw7CnVzaW5nIF
 $manifestName = $archiveName + '.p7m'
 $files = @('CLOUD-JHAKORN.ps1', 'CloudWorker.ps1', 'InteractiveIdentity.psm1', 'WebClientState.psm1',
     'CloudWindow.psm1', 'WebDavNative.psm1', 'JHAKORN.ico', 'logo-jhakorn-256.png')
-$temporary = Join-Path ([IO.Path]::GetTempPath()) ('CLOUD-JHAKORN-' + [guid]::NewGuid().ToString('N'))
-[void][IO.Directory]::CreateDirectory($temporary)
+$temporary = $null
 $launchError = $null
+$interfaceConfirmed = $false
+$consoleHost = $Host.Name -eq 'ConsoleHost' -and -not (Get-Variable PSSenderInfo -ErrorAction SilentlyContinue)
+$hiddenConsole = [IntPtr]::Zero
 try {
+    if ($consoleHost -and -not $ValidateOnly -and -not $env:WT_SESSION -and -not [Console]::IsInputRedirected) {
+        $hiddenConsole = Hide-CloudConsole
+    }
+    $temporary = Join-Path ([IO.Path]::GetTempPath()) ('CLOUD-JHAKORN-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($temporary)
     $zipPath = Join-Path $temporary $archiveName
     $manifestPath = Join-Path $temporary $manifestName
     if ($PackageFile) {
@@ -276,6 +340,7 @@ try {
     try {
         $proc = Start-Process @start
         Wait-CloudInterface $startup $proc
+        $interfaceConfirmed = $true
     } finally {
         $startup.Dispose()
         if ($proc) { $proc.Dispose() }
@@ -283,10 +348,19 @@ try {
 } catch {
     $launchError = $_
 } finally {
-    Remove-CloudStage $temporary ($files + @($archiveName, $manifestName))
+    try {
+        if ($temporary -and [IO.Directory]::Exists($temporary)) {
+            Remove-CloudStage $temporary ($files + @($archiveName, $manifestName))
+        }
+    } catch {
+        if (-not $launchError) { $launchError = $_ }
+    } finally {
+        if (($launchError -or -not $interfaceConfirmed) -and $hiddenConsole -ne [IntPtr]::Zero) {
+            [Jhakorn.Cloud.BootstrapConsole]::Restore($hiddenConsole)
+        }
+    }
 }
 
-$consoleHost = $Host.Name -eq 'ConsoleHost' -and -not (Get-Variable PSSenderInfo -ErrorAction SilentlyContinue)
 if ($launchError) {
     if ($consoleHost -and -not [Console]::IsInputRedirected) {
         $arguments = [Environment]::GetCommandLineArgs()
